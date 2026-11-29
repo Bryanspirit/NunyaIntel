@@ -335,6 +335,9 @@ def test_replay(client):
     rnd, t, _, u, v, us, vs, label = kill
     assert t == 10.0 and 0 <= u <= 1 and us is not None  # 10 s after the buy phase ended
     assert "Alice" in label and "operator" in label
+    # a precise cast carries the caster's aim heading on the minimap (9th element, radians)
+    util = next(e for e in j["events"] if e[2] == "util")
+    assert len(util) == 9 and -3.15 <= util[8] <= 3.15
     assert client.get("/api/replay", params={"team": "A", "map": "nowhere"}).status_code == 404
     attack = client.get("/api/replay", params={"team": "A", "map": "testmap", "side": "defender"})
     assert attack.json()["rounds"] == []  # A only attacked in the fixture

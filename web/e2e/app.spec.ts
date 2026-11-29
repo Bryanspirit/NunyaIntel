@@ -89,6 +89,46 @@ test("replay: one round plays and shows the win-chance line", async ({ page, pro
   void problems;
 });
 
+test("replay radar: zoom, rotate, follow a player, waypoints, clusters", async ({ page, problems }) => {
+  await page.goto(go("replay"));
+  const round = page.getByRole("combobox").filter({ has: page.locator('option[value="all"]') });
+  await round.selectOption({ index: 1 });
+  const radar = page.locator("canvas.radar-canvas");
+  await expect(radar).toBeVisible();
+  const zoom = page.locator(".radar-zoom");
+  await expect(zoom).toHaveText("1.0×");
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await expect(zoom).toHaveText("1.4×");
+  await page.getByRole("button", { name: "Rotate right" }).click();
+  await expect(page.getByRole("button", { name: /North up \(now 15°\)/ })).toBeVisible();
+  await page.getByRole("button", { name: "Reset view" }).click();
+  await expect(zoom).toHaveText("1.0×");
+  // jump to the end of the round so players have been seen, then follow one from the roster
+  const time = page.getByLabel("Round time");
+  await time.fill(await time.evaluate((el: HTMLInputElement) => el.max));
+  const chip = page.locator(".roster-chip").first();
+  await expect(chip).toBeVisible();
+  await chip.click();
+  await expect(chip).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".radar-card")).toBeVisible();
+  await page.getByRole("button", { name: /^Heading up/ }).click();
+  await expect(page.getByRole("button", { name: /^Heading up/ })).toHaveAttribute("aria-pressed", "true");
+  // waypoints: two clicks drop two pins; Clear removes them
+  await page.getByRole("button", { name: "Reset view" }).click();
+  await page.getByRole("button", { name: /Place waypoints/ }).click();
+  const box = (await radar.boundingBox())!;
+  await radar.click({ position: { x: box.width * 0.2, y: box.height * 0.2 } });
+  await radar.click({ position: { x: box.width * 0.3, y: box.height * 0.25 } });
+  await expect(page.getByRole("button", { name: "✕ Clear 2" })).toBeVisible();
+  await page.getByRole("button", { name: "✕ Clear 2" }).click();
+  // circular radar and the cluster view render without errors
+  await page.getByRole("button", { name: /Radar$/ }).click();
+  await page.getByRole("button", { name: "Clusters" }).click();
+  await round.selectOption("all");
+  await expect(radar).toBeVisible();
+  void problems;
+});
+
 test("match story: a round opens in the replay", async ({ page, problems }) => {
   await page.goto(go("matches"));
   await page.locator("tr.clickable-row").first().click();

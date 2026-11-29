@@ -5,17 +5,22 @@ shows *events*, not moving players:
 
   kill    the team killed an enemy: target = victim's position, source = killer's position
   death   a team member died:        target = victim's position, source = killer's position
-  util    the team cast an ability:  target = cast position (supplement when precise)
+  util    the team cast an ability:  target = where the caster stood (supplement when precise)
   plant   a spike plant (by the team or against it)
   defuse  a spike defuse
 
 Events are sent compactly as arrays, since a map can have ~7,000 of them:
   [round_index, t_seconds, kind, u, v, u_source, v_source, label]
 with u, v already converted to minimap coordinates (0..1).
+
+A util event with a precise cast also carries a 9th element: the caster's aim heading on the
+minimap, in radians (atan2 of the minimap direction: 0 = right, pi/2 = down). The radar uses it
+to point a player's marker the way they were looking. Older clients simply ignore it.
 """
 
 from __future__ import annotations
 
+import math
 import sqlite3
 
 from nunyaintel.maps import MapInfo
@@ -70,7 +75,15 @@ def replay(
     }
     events: list[list] = []
 
-    def add(key, at, kind, xy, src, label):
+    def heading(xy, view):
+        """Aim direction on the minimap: project a point 1 m along the view vector."""
+        if view[0] is None or view[1] is None or (view[0] == 0 and view[1] == 0):
+            return None
+        u0, v0 = map_info.to_minimap(*xy)
+        u1, v1 = map_info.to_minimap(xy[0] + view[0] * 100, xy[1] + view[1] * 100)
+        return round(math.atan2(v1 - v0, u1 - u0), 2)
+
+    def add(key, at, kind, xy, src, label, aim=None):
         i = index.get(key)
         b = buy_end.get(key)
         if i is None or not b or not at:
@@ -82,7 +95,7 @@ def replay(
         if u is None:
             return
         us, vs = uv(*src) if src else (None, None)
-        events.append([i, round(t, 2), kind, u, v, us, vs, label])
+        events.append([i, round(t, 2), kind, u, v, us, vs, label, *([aim] if aim is not None else [])])
 
     for s, g, n, at, killer, kteam, victim, weapon, kx, ky, vx, vy in con.execute(
         f"""SELECT series_id, game_id, round_num, occurred_at, killer_id, killer_team_id,
@@ -96,15 +109,17 @@ def replay(
             label += f" ({weapon})"
         add((s, g, n), at, kind, (vx, vy), (kx, ky), label)
 
-    for s, g, n, at, pid, ability, cx, cy, gx, gy in con.execute(
+    for s, g, n, at, pid, ability, cx, cy, gx, gy, wx, wy in con.execute(
         f"""SELECT series_id, game_id, round_num, occurred_at, player_id, ability,
-                   cast_x, cast_y, grid_x, grid_y
+                   cast_x, cast_y, grid_x, grid_y, view_x, view_y
             FROM abilities x WHERE {where} AND team_id = ?
               AND COALESCE(slot, '') != 'PASSIVE'""",
         [*params, team_id],
     ):
-        xy = (cx, cy) if cx is not None else (gx, gy)
-        add((s, g, n), at, "util", xy, None, f"{players.get(pid, pid)}: {ability}")
+        precise = cx is not None and cy is not None
+        xy = (cx, cy) if precise else (gx, gy)
+        aim = heading(xy, (wx, wy)) if precise else None
+        add((s, g, n), at, "util", xy, None, f"{players.get(pid, pid)}: {ability}", aim)
 
     for s, g, n, at, team, action, x, y in con.execute(
         f"""SELECT series_id, game_id, round_num, occurred_at, team_id, action, x, y

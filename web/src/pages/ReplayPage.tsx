@@ -1,19 +1,23 @@
-// Replay: a team's rounds on one map, animated on the minimap (canvas), with a scrubbable timeline.
+// Replay: a team's rounds on one map, animated on the tactical radar, with a scrubbable timeline.
 //
 // We only know positions at events (casts, shots, deaths), so the replay shows events, not moving
-// players. Two views:
+// players. Three views:
 //   Live      events flash in and fade over a few seconds (kills draw a shooter -> victim tracer)
 //   Build-up  everything stays: the time-lapse paints the team's habits onto the map
+//   Clusters  overlapping events merge into bubbles (count + a ring of what kind), per zoom level
+// In a single round the radar also shows every player's last known position (components/radar).
 //
 // Why <canvas> and not SVG: up to ~7,000 marks redrawn 60 times a second. SVG would create a DOM
 // element per mark; a canvas just paints pixels, so redrawing is cheap.
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { apiUrl, type MapInfo, type Replay, type ReplayEvent, type ReplayKind } from "../api";
 import { PageHero, Panel } from "../components/broadcast";
 import { Empty } from "../components/ui";
 import { SIDE_LABEL, title, WIN_TYPE_LABEL } from "../format";
 import { useReducedMotion } from "../components/motion";
+import { RadarStage, type RadarSize } from "../components/radar/RadarStage";
+import type { Area, Mode } from "../components/radar/draw";
 import { useApi } from "../useApi";
 import type { Selection } from "../useSelection";
 
@@ -35,7 +39,6 @@ const LABELS: Record<ReplayKind, string> = {
   defuse: "Defuses",
 };
 const KINDS = Object.keys(COLORS) as ReplayKind[];
-const FADE_S = 6; // live view: how long an event stays visible
 const SPEEDS = [1, 2, 4, 8];
 
 const fmtTime = (t: number) => {
@@ -66,16 +69,14 @@ function Player({ replay, map, teamName, selection }: { replay: Replay; map: Map
   const [t, setT] = useState(linked && linkedT !== null ? Math.max(replay.t_min, linkedT - 3) : -5);
   const [playing, setPlaying] = useState(Boolean(linked) && !reduced);
   const [speed, setSpeed] = useState(2);
-  const [mode, setMode] = useState<"live" | "buildup">("live");
+  const [mode, setMode] = useState<Mode>("live");
   const [round, setRound] = useState<number | "all">(linked ? linked.i : "all");
   const [layers, setLayers] = useState<Record<ReplayKind, boolean>>({ kill: true, death: true, util: true, plant: true, defuse: true });
-  const [hover, setHover] = useState<{ x: number; y: number; e: ReplayEvent } | null>(null);
   // area tool: drag a box on the 2D map (in minimap u, v) to get stats for that area / filter to it
   const [selecting, setSelecting] = useState(false);
   const [area, setArea] = useState<Area | null>(null);
   const [areaOnly, setAreaOnly] = useState(false);
-  const dragFrom = useRef<{ u: number; v: number } | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [size, setSize] = useState<RadarSize>("m");
   const [view, setView] = useState<"2d" | "3d">("2d");
   const [autoRotate, setAutoRotate] = useState(false);
   const [resetKey, setResetKey] = useState(0);
@@ -121,89 +122,6 @@ function Player({ replay, map, teamName, selection }: { replay: Replay; map: Map
     return () => cancelAnimationFrame(frame);
   }, [playing, speed, tEnd]);
 
-  // ---- draw the current moment onto the canvas ----
-  const draw = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1; // crisp on high-DPI screens
-    if (canvas.width !== Math.round(rect.width * dpr)) {
-      canvas.width = Math.round(rect.width * dpr);
-      canvas.height = Math.round(rect.height * dpr);
-    }
-    const ctx = canvas.getContext("2d")!;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const W = rect.width;
-    ctx.clearRect(0, 0, W, rect.height);
-    const many = round === "all";
-    for (const e of events) {
-      const [, et, kind, u, v, us, vs] = e;
-      if (et > t) break; // sorted by time: nothing later is visible yet
-      const age = t - et;
-      let alpha: number;
-      if (mode === "buildup") alpha = many ? 0.35 : 0.85;
-      else if (kind === "plant" || kind === "defuse") alpha = age < 40 ? 1 : 0; // plants stay a while
-      else alpha = Math.max(0, 1 - age / FADE_S);
-      if (alpha <= 0) continue;
-      const x = u * W, y = v * W;
-      ctx.globalAlpha = alpha;
-      ctx.strokeStyle = ctx.fillStyle = COLORS[kind];
-      if ((kind === "kill" || kind === "death") && us !== null && vs !== null && (mode === "live" || !many)) {
-        // tracer from shooter to victim, drawn out over the first 0.35 s
-        const grow = Math.min(1, age / 0.35);
-        const sx = us * W, sy = vs * W;
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(sx, sy);
-        ctx.lineTo(sx + (x - sx) * grow, sy + (y - sy) * grow);
-        ctx.stroke();
-      }
-      if (kind === "kill" || kind === "death") {
-        const r = many && mode === "buildup" ? 3 : 6;
-        ctx.lineWidth = 2.5;
-        ctx.beginPath();
-        ctx.moveTo(x - r, y - r); ctx.lineTo(x + r, y + r);
-        ctx.moveTo(x + r, y - r); ctx.lineTo(x - r, y + r);
-        ctx.stroke();
-      } else if (kind === "util") {
-        ctx.beginPath();
-        ctx.arc(x, y, many && mode === "buildup" ? 2 : 4, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        // plant / defuse: a diamond with a pulse ring in the live view
-        const s = 8;
-        ctx.beginPath();
-        ctx.moveTo(x, y - s); ctx.lineTo(x + s, y); ctx.lineTo(x, y + s); ctx.lineTo(x - s, y);
-        ctx.closePath();
-        ctx.fill();
-        if (mode === "live" && !reduced && age < 3) {
-          ctx.globalAlpha = alpha * (1 - age / 3);
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.arc(x, y, s + age * 14, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-      }
-    }
-    ctx.globalAlpha = 1;
-    if (area) {
-      const ax = area.u1 * W, ay = area.v1 * W, aw = (area.u2 - area.u1) * W, ah = (area.v2 - area.v1) * W;
-      ctx.fillStyle = "rgba(255, 255, 255, 0.06)";
-      ctx.fillRect(ax, ay, aw, ah);
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([6, 4]);
-      ctx.strokeRect(ax, ay, aw, ah);
-      ctx.setLineDash([]);
-    }
-  }, [events, t, mode, round, reduced, area]);
-
-  useEffect(draw, [draw]);
-  useEffect(() => {
-    window.addEventListener("resize", draw);
-    return () => window.removeEventListener("resize", draw);
-  }, [draw]);
-
   // ---- keyboard: Space = play/pause, arrows = step 1 s ----
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
@@ -215,20 +133,6 @@ function Player({ replay, map, teamName, selection }: { replay: Replay; map: Map
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [tEnd, replay.t_min]);
-
-  // ---- hover: nearest visible event within 12 px ----
-  const onMove = (ev: React.MouseEvent<HTMLCanvasElement>) => {
-    const rect = ev.currentTarget.getBoundingClientRect();
-    const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
-    let best: ReplayEvent | null = null, bestD = 12 * 12;
-    for (const e of events) {
-      if (e[1] > t) break;
-      if (mode === "live" && e[2] !== "plant" && e[2] !== "defuse" && t - e[1] > FADE_S) continue;
-      const dx = e[3] * rect.width - mx, dy = e[4] * rect.width - my, d = dx * dx + dy * dy;
-      if (d < bestD) { bestD = d; best = e; }
-    }
-    setHover(best ? { x: mx, y: my, e: best } : null);
-  };
 
   // counts so far (the scoreboard under the map)
   const counts = useMemo(() => {
@@ -253,8 +157,8 @@ function Player({ replay, map, teamName, selection }: { replay: Replay; map: Map
       />
 
       <Panel title={roundInfo ? `Round ${roundInfo.round} vs ${roundInfo.opponent}` : `All ${replay.rounds.length} rounds, overlaid`} index={0}
-        aside="Space = play/pause · ← → = 1 s · hover a mark for details · click the strip to jump">
-        <div className="replay">
+        aside="Space = play/pause · ← → = 1 s · click a marker for details · drag to pan · click the strip to jump">
+        <div className={`replay radar-size-${size}`}>
           <div className="replay-stage">
             <div className="view-bar">
               <div className="seg">
@@ -273,44 +177,28 @@ function Player({ replay, map, teamName, selection }: { replay: Replay; map: Map
                 </>
               )}
             </div>
-            <div className={view === "3d" ? "minimap-frame stage3d" : "minimap-frame"}>
-              {view === "3d" ? (
+            {view === "3d" ? (
+              <div className="minimap-frame stage3d">
                 <Suspense fallback={<div className="minimap-missing">Loading 3D…</div>}>
-                  <Replay3D mapUrl={map.minimap_url} floor={floor.data} events={events} t={t} mode={mode}
+                  <Replay3D mapUrl={map.minimap_url} floor={floor.data} events={events} t={t} mode={mode === "live" ? "live" : "buildup"}
                     dense={round === "all"} autoRotate={autoRotate && !reduced} resetKey={resetKey}
                     zoomKey={zoom.key} zoomDir={zoom.dir} />
                 </Suspense>
-              ) : (
-                <>
-                  {map.minimap_url && <img src={map.minimap_url} alt={`${map.name} minimap`} draggable={false} />}
-                  <canvas ref={canvasRef} className={selecting ? "replay-canvas selecting" : "replay-canvas"}
-                    onMouseDown={(ev) => { if (selecting) { dragFrom.current = uvOf(ev); setArea(null); } }}
-                    onMouseMove={(ev) => {
-                      if (selecting && dragFrom.current) setArea(boxFrom(dragFrom.current, uvOf(ev)));
-                      else onMove(ev);
-                    }}
-                    onMouseUp={(ev) => {
-                      if (!selecting || !dragFrom.current) return;
-                      const box = boxFrom(dragFrom.current, uvOf(ev));
-                      setArea(box.u2 - box.u1 > 0.01 && box.v2 - box.v1 > 0.01 ? box : null); // ignore a plain click
-                      dragFrom.current = null;
-                      setSelecting(false);
-                    }}
-                    onMouseLeave={() => setHover(null)} />
-                </>
-              )}
-              <div className="replay-clock">
+                <div className="replay-clock">
                 {fmtTime(t)}
                 <span>{t < 0 ? "buy phase" : "round time"}</span>
               </div>
-              {view === "2d" && hover && (
-                <div className="replay-tip" style={{ left: hover.x + 14, top: hover.y + 10 }}>
-                  <b style={{ color: COLORS[hover.e[2]] }}>{LABELS[hover.e[2]].replace(/s$/, "")}</b> at {fmtTime(hover.e[1])}
-                  <div>{hover.e[7]}</div>
-                  {round === "all" && <div className="muted">{describe(replay, hover.e[0])}</div>}
-                </div>
-              )}
-            </div>
+              </div>
+            ) : (
+              <RadarStage map={map} events={events} allEvents={replay.events} round={round} t={t} mode={mode}
+                colors={COLORS} labels={LABELS} reduced={reduced} area={area} onArea={setArea}
+                selecting={selecting} onSelectingDone={() => setSelecting(false)}
+                describeRound={(i) => describe(replay, i)} fmtTime={fmtTime} size={size} onSize={setSize}
+                overlay={<div className="replay-clock">
+                {fmtTime(t)}
+                <span>{t < 0 ? "buy phase" : "round time"}</span>
+              </div>} />
+            )}
             <div className="replay-score">
               {KINDS.map((k) => (
                 <span key={k} style={{ color: COLORS[k] }}><b>{counts[k]}</b> {LABELS[k]}</span>
@@ -361,6 +249,8 @@ function Player({ replay, map, teamName, selection }: { replay: Replay; map: Map
               <div className="seg">
                 <button className={mode === "live" ? "on" : ""} onClick={() => setMode("live")}>Live</button>
                 <button className={mode === "buildup" ? "on" : ""} onClick={() => setMode("buildup")}>Build-up</button>
+                <button className={mode === "clusters" ? "on" : ""} onClick={() => setMode("clusters")}
+                  title="Merge overlapping events into bubbles; zoom in to split them">Clusters</button>
               </div>
               <div className="layers">
                 {KINDS.map((k) => (
@@ -401,18 +291,7 @@ function Player({ replay, map, teamName, selection }: { replay: Replay; map: Map
 
 // ---- area tool ---------------------------------------------------------------------------------
 
-interface Area { u1: number; v1: number; u2: number; v2: number } // minimap 0..1, top-left to bottom-right
-
 const inArea = (e: ReplayEvent, a: Area) => e[3] >= a.u1 && e[3] <= a.u2 && e[4] >= a.v1 && e[4] <= a.v2;
-
-function uvOf(ev: React.MouseEvent<HTMLCanvasElement>): { u: number; v: number } {
-  const r = ev.currentTarget.getBoundingClientRect();
-  return { u: (ev.clientX - r.left) / r.width, v: (ev.clientY - r.top) / r.height };
-}
-
-function boxFrom(a: { u: number; v: number }, b: { u: number; v: number }): Area {
-  return { u1: Math.min(a.u, b.u), v1: Math.min(a.v, b.v), u2: Math.max(a.u, b.u), v2: Math.max(a.v, b.v) };
-}
 
 /** Name the box after the callout nearest its centre, e.g. "A Main". */
 function regionName(map: MapInfo, a: Area): string {

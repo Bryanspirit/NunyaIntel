@@ -11,6 +11,38 @@ One entry per build step: what we built, the key ideas behind it, how to run it,
 
 ---
 
+## The tactical radar: the Replay's 2D map becomes interactive (main, 29 Nov 2026)
+
+**What:** The Replay tab's 2D map is now a radar you can zoom, pan and rotate, as a square map or a circular radar.
+- **Players:** in a single round it shows every player's **last known position**: our players as round avatars, enemies seen as diamonds. Each marker shows which way the player was facing and how old the information is.
+- **Markers:** bomb-site hexagons, callout labels that never overlap, and your own numbered waypoints with the route length in metres.
+- **Clusters:** a new **Clusters** view merges overlapping events into bubbles.
+
+**Key ideas**
+- **Honest about the data:**
+  - We don't have continuous player positions. We only know where a player was when they shot, cast or died.
+  - So a marker means "last seen here", and it fades as that sighting gets older. A dashed ring means older than 5 seconds; enemies disappear after 12 seconds.
+  - The short glide between two sightings is labelled as a visual transition, not a tracked path.
+- **Facing comes from real data:**
+  - For a kill, the shooter faced the victim.
+  - For an ability cast, the data stores where the caster *aimed*. The replay API now sends that as an optional 9th field on utility events (`timeline.py`), so older clients just ignore it.
+- **A camera is three numbers plus a zoom:** a centre point, a zoom and a rotation.
+  - `project` turns a map point into a screen pixel, and `unproject` runs the same steps backwards (that's how a click becomes a map position).
+  - Zoom-to-cursor = zoom, then shift the centre so the point under the mouse stays put.
+- **Smooth without guessing frame rates:**
+  - The camera moves a fixed *share* of the remaining distance per second (exponential smoothing, `ease`). It starts fast and settles gently at 30 or 144 fps.
+  - Zoom eases in log space, so 1× to 2× feels the same as 4× to 8×.
+- **Draw markers in screen space:** each point is projected first, then drawn. So markers and labels stay the same size and upright at any zoom or rotation. Only the map image goes through the camera transform.
+- **Clustering in screen pixels, not map units:** zooming in splits a bubble apart and zooming out merges it. A grid of buckets keeps it O(n) for ~7,000 events.
+- **Metres from the callouts:** callouts carry both game coordinates (cm) and minimap coordinates. The median ratio over all callout pairs gives metres per minimap unit, which drives the scale bar and the waypoint route length.
+- **Don't hijack scrolling:** the mouse wheel only zooms with Ctrl (and trackpad pinch) or once the radar has focus.
+
+**Run it:** open Replay, pick one round, press play. Try ＋/－, Q/E to rotate, ⇧ heading-up, the player chips under the map, and "Place waypoints".
+
+**Read:** `web/src/components/radar/camera.ts` (the maths), `intel.ts` (events → player tracks), `draw.ts` (one frame), `RadarStage.tsx` (input and HUD). The test is "replay radar" in `web/e2e/app.spec.ts`.
+
+---
+
 ## The official rules, a coach's brief, form over time, and the write-up (main, 20 Nov 2026)
 
 **What:**

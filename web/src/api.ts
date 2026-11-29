@@ -387,8 +387,12 @@ export interface BuyCall {
 
 export type ReplayKind = "kill" | "death" | "util" | "plant" | "defuse";
 
-/** [round index, seconds from buy-phase end, kind, u, v, source u, source v, label] */
-export type ReplayEvent = [number, number, ReplayKind, number, number, number | null, number | null, string];
+/**
+ * [round index, seconds from buy-phase end, kind, u, v, source u, source v, label, aim?]
+ * aim (util only, when the cast is precise): the caster's aim heading on the minimap in radians
+ * (0 = right, pi/2 = down).
+ */
+export type ReplayEvent = [number, number, ReplayKind, number, number, number | null, number | null, string, number?];
 
 export interface ReplayRound {
   i: number;
